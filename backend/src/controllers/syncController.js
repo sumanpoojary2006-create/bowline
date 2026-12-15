@@ -6,7 +6,9 @@ import Listing from '../models/Listing.js';
 import { calculateBookingPrice } from '../utils/pricing.js';
 import {
   isSheetsConfigured,
+  isAttendanceSheetsConfigured,
   checkSheetsConnection,
+  checkAttendanceSheetsConnection,
   pushAllBookingsToSheet,
   pushAllFullBookingsToSheet,
   groupCellsIntoBookings,
@@ -20,6 +22,15 @@ import { syncAllAirbnbCalendars, syncListingFromAirbnb, FULL_HOUSE_SETTING_KEY }
 import AppSetting from '../models/AppSetting.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+// First/last 4 characters only — enough to spot a mismatched or truncated
+// env var value in a diagnostic response without exposing the secret.
+const fingerprint = (value) => {
+  if (!value) return null;
+  const str = String(value);
+  if (str.length <= 8) return `${str.length} chars`;
+  return `${str.slice(0, 4)}...${str.slice(-4)} (${str.length} chars)`;
+};
 
 // Escape regex metacharacters (e.g. the parentheses in "Dormitory (Open Loft)")
 // so room names are matched literally, not as regex syntax.
@@ -36,7 +47,10 @@ const LEGACY_ROOM_MAP = {
 
 // ── GET /api/sync/status ────────────────────────────────────────────────────
 export const getSyncStatus = async (req, res) => {
-  const connection = await checkSheetsConnection();
+  const [connection, attendanceConnection] = await Promise.all([
+    checkSheetsConnection(),
+    checkAttendanceSheetsConnection(),
+  ]);
   res.json({
     configured: isSheetsConfigured(),
     connected: connection.connected,
@@ -44,6 +58,16 @@ export const getSyncStatus = async (req, res) => {
     appsScriptUrl: process.env.APPS_SCRIPT_WEB_APP_URL
       ? '(set)'
       : null,
+    attendanceConfigured: isAttendanceSheetsConfigured(),
+    attendanceConnected: attendanceConnection.connected,
+    attendanceConnectionError: attendanceConnection.error,
+    attendanceAppsScriptUrl: process.env.ATTENDANCE_APPS_SCRIPT_WEB_APP_URL
+      ? '(set)'
+      : null,
+    // Partial fingerprints only (first/last 4 chars) — enough to confirm a
+    // value matches expectations without exposing the secret itself.
+    attendanceSecretFingerprint: fingerprint(process.env.ATTENDANCE_SHEETS_WEBHOOK_SECRET),
+    deployedCommit: process.env.VERCEL_GIT_COMMIT_SHA || null,
   });
 };
 

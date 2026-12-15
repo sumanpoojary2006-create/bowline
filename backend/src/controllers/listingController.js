@@ -41,6 +41,7 @@ const buildListingPayload = async (body, files = []) => {
     shortDescription: body.shortDescription,
     price: Number(body.price),
     priceUnit: body.priceUnit,
+    weekendPrice: body.weekendPrice ? Number(body.weekendPrice) : null,
     maxOccupancy: Number(body.maxOccupancy || 1),
     capacity: Number(body.capacity || body.maxOccupancy || 1),
     amenities: parseArray(body.amenities),

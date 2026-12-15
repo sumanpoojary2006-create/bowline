@@ -2,11 +2,19 @@ import Employee from '../models/Employee.js';
 import Attendance from '../models/Attendance.js';
 import ChecklistSubmission from '../models/ChecklistSubmission.js';
 import ChecklistItem from '../models/ChecklistItem.js';
-import AppSetting from '../models/AppSetting.js';
+import Leave from '../models/Leave.js';
+import LaundrySubmission from '../models/LaundrySubmission.js';
 import { getChecklistTemplate } from '../config/checklistTemplates.js';
 import { slugify } from '../utils/slugify.js';
+import { computeMonthlySalary } from '../utils/salary.js';
+import { buildAttendanceCalendar } from '../utils/attendanceCalendar.js';
+import { istWallTimeToDate } from '../utils/istTime.js';
 
 const ATTENDANCE_WINDOW_DAYS = 30;
+// Checkout clock-times (IST), paired with a fixed 9am check-in, that land
+// each override on the correct side of salary.js's full/half threshold:
+// full needs more than a 10-hour shift, half needs 5-10 hours.
+const ADMIN_OVERRIDE_CHECKOUT_HOUR = { full: 20, half: 15 };
 
 const CHECKLIST_ROLES = ['housekeeping', 'kitchen'];
 const CHECKLIST_FIELD_TYPES = ['boolean', 'status', 'number', 'text'];
@@ -19,6 +27,8 @@ const formatEmployee = (employee) => ({
   role: employee.role,
   active: employee.active,
   joinDate: employee.joinDate,
+  monthlySalary: employee.monthlySalary,
+  leavesPerMonth: employee.leavesPerMonth,
 });
 
 export const getEmployees = async (req, res, next) => {
@@ -30,10 +40,13 @@ export const getEmployees = async (req, res, next) => {
     ]);
     const scoreMap = new Map(scores.map((entry) => [String(entry._id), Math.round(entry.avgScore)]));
 
+    const salaries = await Promise.all(employees.map((employee) => computeMonthlySalary(employee)));
+
     res.json({
-      employees: employees.map((employee) => ({
+      employees: employees.map((employee, index) => ({
         ...formatEmployee(employee),
         score: scoreMap.get(String(employee._id)) ?? null,
+        currentMonthSalary: salaries[index],
       })),
     });
   } catch (error) {
@@ -43,7 +56,7 @@ export const getEmployees = async (req, res, next) => {
 
 export const createEmployee = async (req, res, next) => {
   try {
-    const { name, phone, email, password, role } = req.body;
+    const { name, phone, email, password, role, monthlySalary, leavesPerMonth } = req.body;
 
     if (!name || !phone || !password || !role) {
       res.status(400);
@@ -56,7 +69,15 @@ export const createEmployee = async (req, res, next) => {
       throw new Error('An employee with this phone number already exists');
     }
 
-    const employee = await Employee.create({ name, phone, email, password, role });
+    const employee = await Employee.create({
+      name,
+      phone,
+      email,
+      password,
+      role,
+      monthlySalary: Math.max(0, Number(monthlySalary) || 0),
+      leavesPerMonth: Math.max(0, Number(leavesPerMonth) || 0),
+    });
 
     res.status(201).json({ employee: formatEmployee(employee) });
   } catch (error) {
@@ -73,17 +94,140 @@ export const updateEmployee = async (req, res, next) => {
       throw new Error('Employee not found');
     }
 
-    const { name, email, role, active, password } = req.body;
+    const { name, email, role, active, password, monthlySalary, leavesPerMonth } = req.body;
 
     if (name !== undefined) employee.name = name;
     if (email !== undefined) employee.email = email;
     if (role !== undefined) employee.role = role;
     if (active !== undefined) employee.active = active;
     if (password) employee.password = password;
+    if (monthlySalary !== undefined) employee.monthlySalary = Math.max(0, Number(monthlySalary) || 0);
+    if (leavesPerMonth !== undefined) employee.leavesPerMonth = Math.max(0, Number(leavesPerMonth) || 0);
 
     await employee.save();
 
     res.json({ employee: formatEmployee(employee) });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Deletes the employee account plus every record tied to it — attendance,
+// leave, checklist submissions, and laundry submissions — so nothing is left
+// pointing at a deleted employee in other admin views.
+export const deleteEmployee = async (req, res, next) => {
+  try {
+    const employee = await Employee.findById(req.params.id);
+    if (!employee) {
+      res.status(404);
+      throw new Error('Employee not found');
+    }
+
+    await Promise.all([
+      Attendance.deleteMany({ employee: employee._id }),
+      Leave.deleteMany({ employee: employee._id }),
+      ChecklistSubmission.deleteMany({ employee: employee._id }),
+      LaundrySubmission.deleteMany({ staffId: String(employee._id) }),
+    ]);
+    await employee.deleteOne();
+
+    res.json({ success: true });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getEmployeeSalary = async (req, res, next) => {
+  try {
+    const employee = await Employee.findById(req.params.id);
+    if (!employee) {
+      res.status(404);
+      throw new Error('Employee not found');
+    }
+
+    const summary = await computeMonthlySalary(employee, req.query.month);
+    res.json({ salary: summary });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getAllLeaves = async (req, res, next) => {
+  try {
+    const { employeeId, month } = req.query;
+    const filter = {};
+    if (employeeId) filter.employee = employeeId;
+    if (/^\d{4}-\d{2}$/.test(month)) {
+      filter.date = { $gte: `${month}-01`, $lte: `${month}-31` };
+    }
+
+    const leaves = await Leave.find(filter).sort({ date: -1 }).populate('employee', 'name role');
+
+    res.json({ leaves });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getEmployeeAttendanceCalendar = async (req, res, next) => {
+  try {
+    const employee = await Employee.findById(req.params.id);
+    if (!employee) {
+      res.status(404);
+      throw new Error('Employee not found');
+    }
+
+    const result = await buildAttendanceCalendar(employee._id, req.query.month);
+    res.json(result);
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Admin override for a single day: mark a full or half day worked, mark the
+// employee absent (clears any record for that date), or put them on leave
+// (which, like staff-applied leave, blocks check-in for that date).
+export const setAttendanceOverride = async (req, res, next) => {
+  try {
+    const employee = await Employee.findById(req.params.id);
+    if (!employee) {
+      res.status(404);
+      throw new Error('Employee not found');
+    }
+
+    const { date, status } = req.body;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      res.status(400);
+      throw new Error('A valid date is required');
+    }
+    if (!['full', 'half', 'absent', 'leave'].includes(status)) {
+      res.status(400);
+      throw new Error('Status must be full, half, absent, or leave');
+    }
+
+    if (status === 'leave') {
+      await Attendance.deleteOne({ employee: employee._id, date });
+      await Leave.findOneAndUpdate(
+        { employee: employee._id, date },
+        { employee: employee._id, date },
+        { upsert: true }
+      );
+    } else if (status === 'absent') {
+      await Attendance.deleteOne({ employee: employee._id, date });
+      await Leave.deleteOne({ employee: employee._id, date });
+    } else {
+      const checkInAt = istWallTimeToDate(date, 9);
+      const checkOutAt = istWallTimeToDate(date, ADMIN_OVERRIDE_CHECKOUT_HOUR[status]);
+      await Leave.deleteOne({ employee: employee._id, date });
+      await Attendance.findOneAndUpdate(
+        { employee: employee._id, date },
+        { employee: employee._id, date, checkInAt, checkOutAt, status: 'checked-out', checkInIp: '' },
+        { upsert: true }
+      );
+    }
+
+    const result = await buildAttendanceCalendar(employee._id, date.slice(0, 7));
+    res.json(result);
   } catch (error) {
     next(error);
   }
@@ -151,36 +295,6 @@ export const reviewChecklistSubmission = async (req, res, next) => {
     await submission.save();
 
     res.json({ submission });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const getWifiSetting = async (req, res, next) => {
-  try {
-    const setting = await AppSetting.findOne({ key: 'employee_wifi' });
-    res.json({ allowedIps: setting?.allowedIps || [] });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const updateWifiSetting = async (req, res, next) => {
-  try {
-    const { allowedIps } = req.body;
-
-    if (!Array.isArray(allowedIps)) {
-      res.status(400);
-      throw new Error('allowedIps must be an array of IP addresses');
-    }
-
-    const setting = await AppSetting.findOneAndUpdate(
-      { key: 'employee_wifi' },
-      { allowedIps: allowedIps.map((ip) => String(ip).trim()).filter(Boolean) },
-      { upsert: true, new: true }
-    );
-
-    res.json({ allowedIps: setting.allowedIps });
   } catch (error) {
     next(error);
   }

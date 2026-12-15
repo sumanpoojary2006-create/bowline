@@ -7,5 +7,3 @@ export const getClientIp = (req) => {
 
   return (req.ip || '').replace('::ffff:', '');
 };
-
-export const isAllowedIp = (ip, allowedIps = []) => allowedIps.includes(ip);

@@ -15,6 +15,7 @@ import paymentRoutes from './routes/paymentRoutes.js';
 import whatsappRoutes from './routes/whatsappRoutes.js';
 import webhookRoutes from './routes/webhookRoutes.js';
 import employeeRoutes from './routes/employeeRoutes.js';
+import contentRoutes from './routes/contentRoutes.js';
 import reportRoutes from './routes/reportRoutes.js';
 import { errorHandler, notFound } from './middleware/error.js';
 import { createOriginChecker } from './utils/cors.js';
@@ -56,6 +57,7 @@ app.get('/api/health', (_, res) => {
 
 app.use('/api/auth', authRoutes);
 app.use('/api/listings', listingRoutes);
+app.use('/api/content', contentRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/bookings', bookingRoutes);
 app.use('/api/admin', adminRoutes);

@@ -26,20 +26,24 @@ import {
   updateCoupon,
 } from '../controllers/adminController.js';
 import { authorize, protect } from '../middleware/auth.js';
+import { getAdminFaqs, updateFaqs } from '../controllers/faqController.js';
 import {
   createChecklistItem,
   createEmployee,
   deleteChecklistItem,
+  deleteEmployee,
   getAllAttendance,
+  getAllLeaves,
   getChecklistItems,
   getChecklistSubmissions,
+  getEmployeeAttendanceCalendar,
+  getEmployeeSalary,
   getEmployees,
-  getWifiSetting,
   reorderChecklistItems,
+  setAttendanceOverride,
   reviewChecklistSubmission,
   updateChecklistItem,
   updateEmployee,
-  updateWifiSetting,
 } from '../controllers/adminEmployeeController.js';
 
 const router = Router();
@@ -63,11 +67,18 @@ router.get('/coupons', getCoupons);
 router.post('/coupons', createCoupon);
 router.put('/coupons/:id', updateCoupon);
 router.delete('/coupons/:id', deleteCoupon);
+router.get('/faqs', getAdminFaqs);
+router.put('/faqs', updateFaqs);
 
 router.get('/employees', getEmployees);
 router.post('/employees', createEmployee);
 router.put('/employees/:id', updateEmployee);
+router.delete('/employees/:id', deleteEmployee);
 router.get('/attendance', getAllAttendance);
+router.get('/leaves', getAllLeaves);
+router.get('/employees/:id/salary', getEmployeeSalary);
+router.get('/employees/:id/attendance-calendar', getEmployeeAttendanceCalendar);
+router.post('/employees/:id/attendance', setAttendanceOverride);
 router.get('/checklists', getChecklistSubmissions);
 router.put('/checklists/:id', reviewChecklistSubmission);
 
@@ -78,9 +89,6 @@ router.post('/checklist-items', createChecklistItem);
 router.put('/checklist-items/reorder', reorderChecklistItems);
 router.put('/checklist-items/:id', updateChecklistItem);
 router.delete('/checklist-items/:id', deleteChecklistItem);
-
-router.get('/settings/wifi', getWifiSetting);
-router.put('/settings/wifi', updateWifiSetting);
 
 router.get('/laundry', getLaundry);
 router.post('/laundry/stock', addLaundryStockItem);

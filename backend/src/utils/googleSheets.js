@@ -6,8 +6,12 @@
 // Sheet → App:  Apps Script onEdit() POSTs column data to /api/sync/inbound.
 //
 // Required env vars:
-//   APPS_SCRIPT_WEB_APP_URL  – the deployed Apps Script web app URL
-//   SHEETS_WEBHOOK_SECRET    – secret accepted on Sheet → App webhooks
+//   APPS_SCRIPT_WEB_APP_URL  – the deployed Apps Script web app URL for the
+//                              main bookings/laundry/WhatsApp spreadsheet
+//   ATTENDANCE_APPS_SCRIPT_WEB_APP_URL – the deployed Apps Script web app URL
+//                              for the separate staff attendance spreadsheet
+//   SHEETS_WEBHOOK_SECRET    – secret accepted on Sheet → App webhooks, and
+//                              shared by both Apps Script deployments above
 //   APPS_SCRIPT_OUTBOUND_SECRET – optional separate legacy secret used only
 //                                 for App → Sheet calls
 
@@ -50,8 +54,19 @@ export function isSheetsConfigured() {
   );
 }
 
+// The staff attendance spreadsheet is a separate Apps Script deployment from
+// the main bookings/laundry one, with its own secret — ATTENDANCE_SHEETS_WEBHOOK_SECRET
+// — so it never depends on (or is silently overridden by) whatever value
+// SHEETS_WEBHOOK_SECRET or the legacy APPS_SCRIPT_OUTBOUND_SECRET hold for
+// the unrelated main sheet.
+export function isAttendanceSheetsConfigured() {
+  return Boolean(process.env.ATTENDANCE_APPS_SCRIPT_WEB_APP_URL && process.env.ATTENDANCE_SHEETS_WEBHOOK_SECRET);
+}
+
 const getAppsScriptSecret = () =>
   process.env.APPS_SCRIPT_OUTBOUND_SECRET || process.env.SHEETS_WEBHOOK_SECRET || '';
+
+const getAttendanceAppsScriptSecret = () => process.env.ATTENDANCE_SHEETS_WEBHOOK_SECRET || '';
 
 // ── Call the Apps Script web app ───────────────────────────────────────────
 // Apps Script has no locking around the spreadsheet, so concurrent doPost
@@ -71,14 +86,14 @@ function enqueueAppsScriptCall(task) {
   return result;
 }
 
-async function callAppsScript(payload) {
-  const url = process.env.APPS_SCRIPT_WEB_APP_URL;
+async function callAppsScript(payload, urlOverride, secretOverride) {
+  const url = urlOverride || process.env.APPS_SCRIPT_WEB_APP_URL;
   if (!url) return;
 
   return enqueueAppsScriptCall(async () => {
     const body = JSON.stringify({
       ...payload,
-      secret: getAppsScriptSecret(),
+      secret: secretOverride || getAppsScriptSecret(),
     });
 
     // Every operation is an idempotent upsert/clear, so retrying transient
@@ -130,6 +145,26 @@ export async function checkSheetsConnection() {
 
   try {
     await callAppsScript({ action: 'bulkUpsert', items: [] });
+    return { connected: true, error: null };
+  } catch (error) {
+    return { connected: false, error: error.message };
+  }
+}
+
+// Same zero-item no-op, aimed at the attendance spreadsheet's deployment —
+// confirms its URL and secret actually authenticate, not just that the env
+// vars are present.
+export async function checkAttendanceSheetsConnection() {
+  if (!isAttendanceSheetsConfigured()) {
+    return { connected: false, error: 'Attendance sheet sync environment variables are incomplete' };
+  }
+
+  try {
+    await callAppsScript(
+      { action: 'bulkUpsert', items: [] },
+      process.env.ATTENDANCE_APPS_SCRIPT_WEB_APP_URL,
+      getAttendanceAppsScriptSecret()
+    );
     return { connected: true, error: null };
   } catch (error) {
     return { connected: false, error: error.message };
@@ -346,6 +381,45 @@ export async function pushAllFullBookingsToSheet(bookings) {
 
   await callAppsScript({ action: 'bulkUpsertBookings', items });
   return { pushed: items.length };
+}
+
+// ── Staff attendance — one tab per calendar month, 3 columns only ─────────
+// Column order in each "Attendance <Month>" tab (row 1 = headers):
+//   A: Employee Name   B: Check-in   C: Check-out
+export async function writeAttendanceToSheet({ employeeName, date, checkInAt, checkOutAt }) {
+  if (!isAttendanceSheetsConfigured()) return;
+
+  await callAppsScript(
+    {
+      action: 'upsertAttendance',
+      date,
+      employeeName,
+      checkInAt: checkInAt ? new Date(checkInAt).toISOString() : '',
+      checkOutAt: checkOutAt ? new Date(checkOutAt).toISOString() : '',
+    },
+    process.env.ATTENDANCE_APPS_SCRIPT_WEB_APP_URL,
+    getAttendanceAppsScriptSecret()
+  );
+}
+
+// ── Monthly salary summary — one tab per month, reflects leave/salary calc ─
+export async function writeSalarySummaryToSheet({ month, employeeName, summary }) {
+  if (!isAttendanceSheetsConfigured()) return;
+
+  await callAppsScript(
+    {
+      action: 'upsertSalarySummary',
+      month,
+      employeeName,
+      fullDays: summary.fullDays,
+      halfDays: summary.halfDays,
+      leaveDays: summary.leaveDays,
+      excessLeaveDays: summary.excessLeaveDays,
+      calculatedSalary: summary.calculatedSalary,
+    },
+    process.env.ATTENDANCE_APPS_SCRIPT_WEB_APP_URL,
+    getAttendanceAppsScriptSecret()
+  );
 }
 
 // ── Push a WhatsApp contact into the "WhatsApp Leads" tab ─────────────────
