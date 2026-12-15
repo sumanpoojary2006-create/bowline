@@ -400,6 +400,44 @@ export function groupCellsIntoBookings(cells, roomName) {
   return bookings;
 }
 
+// ── Day-range maths for the calendar-column sync ───────────────────────────
+// Sheet cells and booking dates are both stored at UTC midnight, so a plain
+// UTC day index compares and subtracts ranges without any timezone handling.
+const toDayIndex = (date) => Math.floor(new Date(date).getTime() / DAY_MS);
+
+export function daysInRange(startDate, endDate) {
+  const days = [];
+  for (let day = toDayIndex(startDate); day < toDayIndex(endDate); day += 1) days.push(day);
+  return days;
+}
+
+export function mergeDaysIntoRanges(days) {
+  const sorted = [...new Set(days)].sort((a, b) => a - b);
+  const ranges = [];
+
+  for (const day of sorted) {
+    const previous = ranges[ranges.length - 1];
+    if (previous && previous.end === day) previous.end = day + 1;
+    else ranges.push({ start: day, end: day + 1 });
+  }
+
+  return ranges.map((range) => ({
+    startDate: new Date(range.start * DAY_MS),
+    endDate: new Date(range.end * DAY_MS),
+  }));
+}
+
+// A single coloured run can span several separate bookings: Airbnb labels every
+// reservation "Airbnb Guest", so two back-to-back stays (15th–17th and 17th–19th)
+// merge into one unbroken 15th–19th run. Subtract the days a run shares with
+// bookings that did not originate in the sheet, leaving only the stretches the
+// sheet genuinely owns.
+export function subtractCoveredDays(run, coveredDays) {
+  return mergeDaysIntoRanges(
+    daysInRange(run.startDate, run.endDate).filter((day) => !coveredDays.has(day))
+  );
+}
+
 function mapColor(hex) {
   const h = (hex || '').toLowerCase();
   if (h === '#e06666' || h === '#cc0000' || h === '#ea9999') return 'blocked';
