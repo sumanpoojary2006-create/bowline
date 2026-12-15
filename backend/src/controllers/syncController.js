@@ -13,6 +13,8 @@ import {
   pushAllFullBookingsToSheet,
   groupCellsIntoBookings,
   writeFullBookingToSheet,
+  daysInRange,
+  subtractCoveredDays,
   SHEET_ROOM_TO_LISTING,
 } from '../utils/googleSheets.js';
 import { buildIcsCalendar } from '../utils/ical.js';
@@ -163,38 +165,57 @@ export const inboundWebhook = async (req, res, next) => {
 
     const results = { created: 0, updated: 0, cancelled: 0 };
 
-    for (const sb of sheetBookings) {
-      // Calendar columns are a view of website/admin/Airbnb bookings, not
-      // their source of truth. Only records originally created from this
-      // sheet may be edited or cancelled by the column webhook. Otherwise a
-      // harmless sheet refresh can rename, downgrade, or cancel a paid web
-      // booking (and can make an Airbnb record disappear/reappear forever).
-      const existing = existingBookings.find(
-        (b) =>
-          b.source === 'sheet' &&
-          b.startDate.getTime() === sb.startDate.getTime() &&
-          b.endDate.getTime()   === sb.endDate.getTime()
-      );
+    // Calendar columns are a view of website/admin/Airbnb bookings, not their
+    // source of truth. Only records originally created from this sheet may be
+    // edited or cancelled by the column webhook. Otherwise a harmless sheet
+    // refresh can rename, downgrade, or cancel a paid web booking (and can
+    // make an Airbnb record disappear/reappear forever).
+    //
+    // Matching a run to its booking by exact start/end used to miss that
+    // mirror: consecutive cells merge into one run when they share a guest
+    // name, and Airbnb names every reservation "Airbnb Guest", so a 15th–17th
+    // and a 17th–19th stay read back as a single 15th–19th run that equals
+    // neither. The sync then created a sheet-owned duplicate spanning both,
+    // which kept holding the room after the real booking was cancelled.
+    // Compare by day coverage instead.
+    const mirroredDays = new Set();
+    for (const booking of existingBookings) {
+      if (booking.source === 'sheet') continue;
+      for (const day of daysInRange(booking.startDate, booking.endDate)) mirroredDays.add(day);
+    }
 
-      const mirroredBooking = existingBookings.find(
-        (b) =>
-          b.source !== 'sheet' &&
-          b.startDate.getTime() === sb.startDate.getTime() &&
-          b.endDate.getTime()   === sb.endDate.getTime()
+    const sheetOwned = sheetBookings.flatMap((sb) =>
+      subtractCoveredDays(sb, mirroredDays).map((range) => ({ ...sb, ...range }))
+    );
+
+    const sheetRecords = existingBookings.filter((booking) => booking.source === 'sheet');
+    const matchedIds = new Set();
+
+    for (const sb of sheetOwned) {
+      const runDays = new Set(daysInRange(sb.startDate, sb.endDate));
+      const existing = sheetRecords.find(
+        (booking) =>
+          !matchedIds.has(String(booking._id)) &&
+          daysInRange(booking.startDate, booking.endDate).some((day) => runDays.has(day))
       );
 
       if (existing) {
+        matchedIds.add(String(existing._id));
         const newStatus = sb.status;
         const newContactName = newStatus === 'blocked' ? 'Admin Block' : sb.guestName;
         const newBlockNote = newStatus === 'blocked' ? sb.guestName : '';
         if (
           existing.status !== newStatus ||
           existing.contactName !== newContactName ||
-          (existing.blockNote || '') !== newBlockNote
+          (existing.blockNote || '') !== newBlockNote ||
+          existing.startDate.getTime() !== sb.startDate.getTime() ||
+          existing.endDate.getTime() !== sb.endDate.getTime()
         ) {
           existing.status = newStatus;
           existing.contactName = newContactName;
           existing.blockNote = newBlockNote;
+          existing.startDate = sb.startDate;
+          existing.endDate = sb.endDate;
           if (newStatus === 'blocked') {
             existing.paymentStatus = 'paid';
           }
@@ -205,7 +226,7 @@ export const inboundWebhook = async (req, res, next) => {
           }
           results.updated++;
         }
-      } else if (!mirroredBooking) {
+      } else {
         const pricing = await calculateBookingPrice({
           listing,
           bookingType: 'room',
@@ -245,23 +266,17 @@ export const inboundWebhook = async (req, res, next) => {
       }
     }
 
-    // Cancel bookings that were removed from the sheet
-    const sheetRanges = sheetBookings.map((sb) => ({
-      start: sb.startDate.getTime(),
-      end:   sb.endDate.getTime(),
-    }));
-
-    for (const b of existingBookings.filter((booking) => booking.source === 'sheet')) {
-      const stillPresent = sheetRanges.some(
-        (r) => r.start === b.startDate.getTime() && r.end === b.endDate.getTime()
-      );
-      if (!stillPresent) {
-        b.status = 'cancelled';
-        await b.save();
-        const populated = await Booking.findById(b._id).populate('listing').populate('user', 'name email');
-        await writeFullBookingToSheet(populated).catch(() => {});
-        results.cancelled++;
-      }
+    // Cancel sheet-owned bookings the calendar no longer accounts for. A run
+    // that changed shape has already been matched and resized above, so what
+    // is left here is genuinely gone from the sheet — or is now covered by a
+    // real booking and no longer needs a sheet-owned stand-in.
+    for (const booking of sheetRecords) {
+      if (matchedIds.has(String(booking._id))) continue;
+      booking.status = 'cancelled';
+      await booking.save();
+      const populated = await Booking.findById(booking._id).populate('listing').populate('user', 'name email');
+      await writeFullBookingToSheet(populated).catch(() => {});
+      results.cancelled++;
     }
 
     res.json({ ok: true, ...results });
